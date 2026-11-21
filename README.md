@@ -395,67 +395,70 @@ database was not reset or reloaded for this documentation review.
 
 # 10. Experiment 3 — Growth and Partitioning
 
-One of the required experiments is to investigate how the database behaves as the amount of temporal history grows.
+The benchmark loaded successive oldest-first subsets of the five approved
+articles and repeated the historical query test five times per configuration.
+The growth datasets contain 257 revisions (25%), 511 revisions (50%), and
+1,017 revisions (100%). They come from
+`data/real/cleaned_25.json`, `data/real/cleaned_50.json`, and
+`data/real/cleaned.json`. Each revision produces one temporal stored version,
+because one article row is inserted and subsequent revisions update that row.
 
-This experiment focuses on **growth and partitioning**.
+Four configurations were measured: system-time interval partitioning or a
+single history partition, with and without the `(article_id, row_start,
+row_end)` index. Load time is the mean milliseconds for 5 repeated loads,
+query time is the mean across all query points and repetitions, and storage
+values are MariaDB data/index sizes from the summaries.
 
-The motivation is straightforward:
+| Dataset | Revisions | Temporal versions | Data MB | Index MB | Load mean ms | Query mean ms | Partition count |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 25% | 257 | 257 | 76.406 | 0.219 max | 6,317.143-7,417.566 | 1.3747-1.4861 | 14 interval / 2 history |
+| 50% | 511 | 511 | 152.047 | 0.359 max | 12,302.778-15,361.860 | 1.2811-1.6732 | 23 interval / 2 history |
+| 100% | 1,017 | 1,017 | 303.047 | 0.578 max | 24,283.883-49,637.475 | 1.1274-2.3592 | 35 interval / 2 history |
 
-Every historical revision that is preserved contributes additional data to the temporal table.
+The detailed configuration rows are in
+`benchmarks/growth_25_summary.csv`,
+`benchmarks/growth_50_summary.csv`, and
+`benchmarks/growth_100_summary.csv`.
 
-Therefore, as the number of revisions increases:
+### Answers
 
-```text
-More revisions
-      ↓
-More historical rows
-      ↓
-Larger database
-      ↓
-Potentially higher query/storage costs
-```
+1. **How many temporal rows are generated as revisions accumulate?**  
+   The benchmark stored 257, 511, and 1,017 versions for the 257-, 511-, and
+   1,017-revision datasets. Each count equals the number of revisions because
+   each article has one current row and all earlier states remain in its
+   history.
 
-The experiment will investigate this growth and evaluate the effect of partitioning.
+2. **How does database size grow with revisions?**  
+   Data storage was 76.406 MB at 257 revisions, 152.047 MB at 511 revisions,
+   and 303.047 MB at 1,017 revisions. It approximately doubled at each 2x
+   growth step.
 
-## Measurements
+3. **How does query performance change as the dataset grows?**  
+   Overall query means remained close to 1 ms: 1.3747-1.4861 ms at 25%, 
+   1.2811-1.6732 ms at 50%, and 1.1274-2.3592 ms at 100%, across the four
+   configurations. The 100% interval-row-period case was the slowest overall
+   at 2.3592 ms, but no clear monotonic slowdown appears from these runs.
 
-For different dataset sizes, we will record:
+4. **Does partitioning improve management or performance?**  
+   Interval partitioning increased partition count and storage index size, but
+   did not consistently improve query time. Its 25%, 50%, and 100% overall
+   means were 1.4024-1.4440, 1.4527-1.6732, and 1.6521-2.3592 ms; the
+   corresponding single-history means were 1.3747-1.4861, 1.2811-1.2862, and
+   1.1274-1.2561 ms. It therefore helps management more clearly than measured
+   query performance on this dataset.
 
-* Number of articles
-* Number of revisions
-* Number of generated rows
-* Database size
-* Import time
-* Query performance
-* Partition configuration
+5. **What partitioning strategy is appropriate for larger history?**  
+   The better strategy is interval partitioning over a year-aligned or
+   month-aligned time window with the article-and-period index retained,
+   provided the window is chosen from the real data and old partitions are
+   scheduled for archive or drop. The benchmark used one-year interval
+   partitions; no strategy should be selected only from these 257-1017
+   revisions.
 
-The results will allow us to compare the behaviour of the system as the temporal history becomes larger.
-
-### Conceptual experiment
-
-```text
-Small dataset
-      │
-      ▼
-Measure
-      │
-      ▼
-Medium dataset
-      │
-      ▼
-Measure
-      │
-      ▼
-Large dataset
-      │
-      ▼
-Measure
-      │
-      ▼
-Compare growth
-```
-
-Partitioning will then be evaluated as a possible way of managing the resulting temporal data.
+**Recommendation:** Use a single history partition for the current small
+dataset and add interval partitioning only when history and operations justify
+it, while retaining the article-period index and repeating this benchmark on a
+larger machine.
 
 ---
 
@@ -638,9 +641,10 @@ Each experiment folder or file contains enough information to reproduce its resu
 
 # 14. Results
 
-Experimental results will be added as the experiments are completed.
-
-For each experiment, the results should include:
+Experiment 1's real result is in section 8 and
+`docs/experiment1_output.txt`. Experiment 2's real import result is in section
+9 and `docs/real_data_verification.txt`. Experiment 3's measured growth,
+partitioning, storage, load, and query results are in section 10.
 
 ### Setup
 
@@ -675,12 +679,15 @@ The following questions are currently part of the investigation:
 * Does `FOR SYSTEM_TIME AS OF` return the expected article version?
   - Yes, 16 of 16 test cases passed, including boundaries one microsecond apart (`docs/experiment1_output.txt`).
 * How many temporal rows are generated as revisions accumulate?
+  - The benchmark generated 257, 511, and 1,017 stored temporal versions for datasets of the same revision counts (`benchmarks/growth_25_summary.csv`, `benchmarks/growth_50_summary.csv`, `benchmarks/growth_100_summary.csv`).
 * How does database size grow with the number of revisions?
+  - Measured data storage grew from 76.406 MB to 152.047 MB to 303.047 MB for 257, 511, and 1,017 revisions, with approximately linear 2x growth (`benchmarks/growth_*_summary.csv`).
 * How does temporal query performance change as the dataset grows?
+  - Overall mean query time stayed roughly 1-2 ms across 257, 511, and 1,017 revisions; the 100% interval-row-period configuration reached 2.3592 ms, while the fastest 100% mean was 1.1274 ms (`benchmarks/growth_100_summary.csv`).
 * Does partitioning improve the management or performance of the temporal data?
+  - It did not consistently reduce measured query time, although it increased partition count and showed larger index storage; the single-history configurations were generally as fast or faster (`benchmarks/growth_25_summary.csv`, `benchmarks/growth_50_summary.csv`, `benchmarks/growth_100_summary.csv`).
 * What partitioning strategy is appropriate for the resulting history?
-
-These questions will be progressively resolved through the experiments and implementation work.
+  - A year-aligned interval partitioning strategy with an article-period index is the cautious default for larger history, but the current one-machine, 1,017-revision benchmark is too small to demonstrate a clear performance benefit.
 
 ---
 
