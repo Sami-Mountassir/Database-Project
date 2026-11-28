@@ -1,5 +1,14 @@
 # Wikipedia Time Machine
 
+A Wikipedia-like "time machine" built on **MariaDB system-versioned tables**: choose an article and a moment, and see the article exactly as it was.
+
+The project loads real Wikipedia revision histories into MariaDB, checks them revision by revision, measures how the temporal database grows and performs, and provides a small interface to browse the history.
+
+* **Quick start:** section 12 (Setup).
+* **Results:** sections 8 to 10 (three experiments) and the summary in section 14.
+* **Team notes:** `README_PERSON1.md` (schema and temporal model) and `README_PERSON2.md` (data pipeline and real dataset).
+
+---
 
 # 1. Project Goal
 
@@ -61,28 +70,26 @@ can be used to ask which version of an article was present at a particular momen
 
 The central entity of the project is an article and its historical revisions.
 
-A revision is associated with:
+The database keeps **one row per article** (its current state). MariaDB's system versioning keeps every earlier state of that row as history, so each revision becomes one **version** of the article's row.
 
-* an `article_id`
-* a revision date
-* the article content and relevant metadata
-
-Our proposed identifier for a version is:
+The `article` table (full definition in `person1_temporal_schema.sql`):
 
 ```text
-(article_id, ver_date)
+article
+├── article_id      primary key: identifies the article
+├── revision_id     Wikipedia revision id of this version
+├── title
+├── content         full article text (wikitext)
+├── author
+├── revision_date   historical date of the revision, DATETIME(6)
+├── row_start       start of validity of this version (system time)  ┐ managed by MariaDB:
+└── row_end         end of validity of this version (system time)    ┘ PERIOD FOR SYSTEM_TIME
 ```
-
-where:
-
-* `article_id` identifies the article.
-* `ver_date` identifies the revision in the article's timeline.
 
 Conceptually:
 
 ```text
                  ARTICLE
-                    │
                     │
               has revisions
                     │
@@ -91,10 +98,12 @@ Conceptually:
                     │
           ┌─────────┼─────────┐
           │         │         │
-     article_id  ver_date  content
+     article_id  row_start  content
 ```
 
-The exact relational schema will be finalized as the implementation progresses.
+In the first design we proposed identifying a version by `(article_id, ver_date)`. In the implementation the role of `ver_date` is played by `row_start`, the **system time** of the version, while `revision_date` is kept as ordinary data. `FOR SYSTEM_TIME AS OF T` returns the version with `row_start <= T < row_end`.
+
+The table is partitioned by system time into a history partition and a current partition (`p_history`, `p_current`). Experiment 3 compares this with interval partitioning.
 
 ---
 
@@ -122,26 +131,28 @@ That would not represent the historical timeline we are trying to reconstruct.
 
 ## Our approach
 
-We therefore investigate how MariaDB allows us to **control the temporal context during the historical-data import**.
-
-The intended process is:
+The import controls the temporal context. The stored procedure `apply_wikipedia_revision` receives the historical system time of each revision and sets the session clock (`@@timestamp`) to it just before the insert or update, so MariaDB records that historical moment in `row_start`:
 
 ```text
 Historical revision date
           │
           ▼
-Controlled temporal timestamp
+apply_wikipedia_revision(..., p_system_time)
+    SET @@timestamp = UNIX_TIMESTAMP(p_system_time)
           │
           ▼
-MariaDB system-versioned table
+INSERT / UPDATE on the system-versioned table
           │
           ▼
-Historical temporal state
+row_start = the historical moment
 ```
 
-The objective is for the temporal history represented by MariaDB to correspond to the historical revision timeline rather than simply reflecting when the dataset was imported.
+Two details matter:
 
-This mechanism will be validated experimentally before being used in the final implementation.
+1. Revisions are loaded in chronological order for each article. When two revisions share the same second, the loader adds one microsecond to the later one, so both versions exist.
+2. The conversion depends on the session time zone, so every project tool uses UTC.
+
+Experiment 1 (section 8) validated this mechanism on test data, and Experiment 2 (section 9) validated it on real data.
 
 ---
 
@@ -150,27 +161,27 @@ This mechanism will be validated experimentally before being used in the final i
 The overall architecture is:
 
 ```text
-              Wikipedia Revision Data
-                       │
-                       ▼
-                Import Process
-                       │
-                       │
-             Historical dates
-                       │
-                       ▼
-              MariaDB Database
-                       │
-              ┌────────┴────────┐
-              │                 │
-              ▼                 ▼
-       Current Articles    Temporal History
-                                │
-                                ▼
-                       Temporal Queries
-                                │
-                                ▼
-                    Article at time T
+              Wikipedia API
+                    │   pipeline/download.py, pipeline/transform.py
+                    ▼
+        Cleaned revisions (JSON)
+                    │   pipeline/load_real.py  (historical dates)
+                    ▼
+      apply_wikipedia_revision (procedure)
+                    │
+                    ▼
+        MariaDB `article` table (system-versioned)
+              ┌─────┴──────┐
+              ▼            ▼
+      Current article   Temporal history
+                           │
+                           ▼
+                FOR SYSTEM_TIME AS OF
+                           │
+              ┌────────────┴────────────┐
+              ▼                         ▼
+   pipeline/verify_load.py       ui/app.py (Streamlit)
+   independent check             article at time T
 ```
 
 The architecture separates the historical data source from the temporal database and allows the database to be evaluated independently through controlled experiments.
@@ -185,9 +196,9 @@ The project uses:
 MariaDB: 13.0.2-MariaDB-ubu2604
 ```
 
-The exact version is important because temporal-table behaviour and available system-versioning functionality depend on the database version.
+The exact version is important because temporal-table behaviour and available system-versioning functionality depend on the database version. All experiments were run on this version (Docker image `mariadb:latest` at the time of the experiments).
 
-The version used for the experiments will therefore be documented explicitly to make the results reproducible.
+One version-dependent detail: the end of validity of current rows is 2106-02-07, not 2038-01-19, because recent MariaDB versions have a larger `TIMESTAMP` range (see section 8).
 
 ---
 
@@ -195,7 +206,7 @@ The version used for the experiments will therefore be documented explicitly to 
 
 The project is not only an implementation exercise.
 
-An important part of the work is experimentally determining whether our temporal model behaves as expected.
+An important part of the work was experimentally determining whether our temporal model behaves as expected.
 
 Each experiment follows a controlled process:
 
@@ -215,7 +226,7 @@ Record measurements
 Conclusion
 ```
 
-The experiments will be documented together with:
+The experiments (sections 8 to 10) are documented together with:
 
 * the hypothesis or question being investigated
 * the database state before the experiment
@@ -301,6 +312,9 @@ Counts from the test database (`docs/experiment1_output.txt`):
 **Result.** 16 of 16 cases returned the expected revision on MariaDB 13.0.2 (output in docs/experiment1_output.txt). The two revisions in the same second (1003 and 1004) were stored one microsecond apart and both were returned correctly. The current rows end at 2106-02-07 rather than 2038-01-19, because recent MariaDB versions have a larger TIMESTAMP range.
 
 **Conclusion.** The time model is correct to the microsecond when the session time zone is UTC, which every project tool sets.
+
+---
+
 # 9. Experiment 2 — Real Wikipedia History Import
 
 ## Research Question
@@ -336,6 +350,7 @@ Two revisions of the same article can share the same second. The loader separate
 1. `FOR SYSTEM_TIME AS OF <revision time>` must return this revision (same revision id and same content hash).
 2. `FOR SYSTEM_TIME AS OF <one microsecond earlier>` must return the previous revision (or nothing for the first one).
 3. The number of stored versions of each article must equal the number of loaded revisions.
+
 ## Expected result
 
 0 problems: the database holds exactly the revisions of the source file, in the right order.
@@ -374,10 +389,9 @@ excluded from Git. The committed Person 2 README records its measured values and
 checksum. Rebuild commands and distribution details are at the top of
 [README_PERSON2.md](README_PERSON2.md#rebuild-the-approved-real-dataset).
 
-Request for Ghofrane (prepared, not sent): please provide any existing elapsed-time
-record for the verified real-data import, with units, timing boundaries and the
-associated command/database/dataset. Please also provide the original drift-query
-output if available. No reset or reload is needed to answer this request.
+The load time of the verified real import was not recorded. For reference,
+Experiment 3 (section 10) measured loading the same 1,017 revisions in 24.3 to
+49.6 seconds per load, depending on the configuration.
 
 ## Conclusion
 
@@ -448,12 +462,13 @@ The detailed configuration rows are in
    query performance on this dataset.
 
 5. **What partitioning strategy is appropriate for larger history?**  
-   The better strategy is interval partitioning over a year-aligned or
-   month-aligned time window with the article-and-period index retained,
-   provided the window is chosen from the real data and old partitions are
-   scheduled for archive or drop. The benchmark used one-year interval
-   partitions; no strategy should be selected only from these 257-1017
-   revisions.
+   For a larger history, interval partitioning over a year-aligned or
+   month-aligned time window, with the article-and-period index retained,
+   is the cautious choice, provided the window is chosen from the real data
+   and old partitions are scheduled for archive or drop. For the current
+   dataset a single history partition is sufficient. The benchmark used
+   one-year interval partitions; no strategy should be selected only from
+   these 257-1017 revisions.
 
 **Recommendation:** Use a single history partition for the current small
 dataset and add interval partitioning only when history and operations justify
@@ -464,7 +479,7 @@ larger machine.
 
 # 11. Experimental Metrics
 
-The following metrics will be tracked throughout the experiments.
+The following metrics were tracked across the experiments.
 
 | Metric               | Purpose                              |
 | -------------------- | ------------------------------------ |
@@ -476,54 +491,55 @@ The following metrics will be tracked throughout the experiments.
 | Query time           | Measures temporal query performance  |
 | Number of partitions | Evaluates partitioning configuration |
 
-The same metrics should be collected consistently across comparable experiments.
+The same metrics were collected for the comparable growth runs (section 10). Counts and sizes of the real dataset are in section 9. The import time of the verified real import was not recorded (section 9).
 
 ---
 
 # 12. Setup
- 
+
 All commands are for **Windows PowerShell** and are run from the repository root (the folder that contains `pipeline/` and `README.md`).
- 
+
 > **Two kinds of prompt.** `PS C:\...>` is PowerShell: use it for `docker`, `python` and `git`.
 > `MariaDB [...]>` is the SQL client: use it only for SQL. Type `exit` to leave the SQL client.
- 
+
 ## Requirements
- 
+
 * Docker Desktop (running)
 * Python 3 (the team uses 3.13) and `pip`
 * Git
 * The Python packages `PyMySQL` and `streamlit`
 * MariaDB **13.0.2** (from the Docker image, see below)
+
 ## 1. Get the code
- 
+
 ```powershell
 git clone https://github.com/Sami-Mountassir/Database-Project
 cd Database-Project
 python -m pip install PyMySQL streamlit
 ```
- 
+
 ## 2. Start MariaDB
- 
+
 Choose your own root password.
- 
+
 ```powershell
 docker run --name wikipedia-mariadb -e MARIADB_ROOT_PASSWORD=choose_a_password -p 3306:3306 -d mariadb:latest --max-allowed-packet=134217728
 docker ps
 ```
- 
+
 `docker ps` must show `wikipedia-mariadb` with status `Up`. Wait about 20 seconds on the first start. Later, use `docker stop wikipedia-mariadb` and `docker start wikipedia-mariadb`; do not run the `docker run` line twice.
- 
+
 If port 3306 is already used on your machine, use `-p 3307:3306` and add `--port 3307` to every Python command below.
- 
+
 ## 3. Create the database, the user and the schema
- 
+
 ```powershell
 docker cp person1_temporal_schema.sql wikipedia-mariadb:/tmp/person1_temporal_schema.sql
 docker exec -it wikipedia-mariadb mariadb -u root -p
 ```
- 
+
 In the SQL client:
- 
+
 ```sql
 DROP DATABASE IF EXISTS wikipedia_time_machine;
 CREATE DATABASE wikipedia_time_machine CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
@@ -536,55 +552,56 @@ USE wikipedia_time_machine;
 SOURCE /tmp/person1_temporal_schema.sql
 SHOW TABLES;
 ```
- 
+
 `SHOW TABLES` must list `article`. Type `exit` to leave the client. (`DROP DATABASE` deletes everything in that database: use it only on a fresh setup.)
- 
+
 Check that the `bench` user can set the session clock, which the loader needs:
- 
+
 ```powershell
 docker exec -it wikipedia-mariadb mariadb -u bench -pbench -e "SET timestamp = 1700000000; SELECT @@timestamp;"
 ```
- 
+
 It must print `1700000000.000000`.
- 
+
 ## 4. Load and verify the sample data
- 
+
 ```powershell
 python pipeline/load_real.py --input samples/wikipedia_revisions.json --database wikipedia_time_machine --user bench --password bench
 python pipeline/verify_load.py --input samples/wikipedia_revisions.json --database wikipedia_time_machine
 ```
- 
+
 The second command must end with `checked 20 revisions, 0 problem(s)`. Load into an **empty** database only: loading twice corrupts the timeline. To start over, repeat step 3.
- 
+
 ## 5. Run the tests
- 
+
 ```powershell
 python -m unittest discover -s tests -v
 ```
- 
+
 The last line must be `OK`.
- 
+
 ## 6. Run the interface
- 
+
 ```powershell
 python -m streamlit run ui/app.py
 ```
- 
+
 The browser opens at `http://localhost:8501`. The sidebar defaults (host `127.0.0.1`, port `3306`, user `bench`, password `bench`, database `wikipedia_time_machine`) match the setup above.
- 
+
 * Choose an article.
 * Choose the moment either with the **revision slider** or with **exact date and time** (UTC).
 * The page shows the article **as it was** at that moment: title, revision id, author, edit date and the stored text.
 * A date before the first stored version shows "did not exist yet".
 * The **Changes vs previous version** tab shows a side-by-side comparison with the previous version.
+
 Limits of this version: the content is **wikitext** (raw `[[links]]` and `{{templates}}`), not a rendered web page, and all times are UTC.
- 
+
 ## 7. Load the full dataset (optional)
- 
+
 The downloaded data is large and is not stored in Git (`data/` is ignored). The exact commands, the article list, the time window and the dataset size are in `README_PERSON2.md`. The order is always: download, transform, **reset the database (step 3)**, load, verify.
- 
+
 ## Troubleshooting
- 
+
 | Symptom | Cause and fix |
 | ------- | ------------- |
 | `docker: error during connect` | Docker Desktop is not running. Start it and wait until it says it is running. |
@@ -599,11 +616,11 @@ The downloaded data is large and is not stored in Git (`data/` is ignored). The 
 | `Got a packet bigger than 'max_allowed_packet'` | Start the container with `--max-allowed-packet=134217728` as in step 2. |
 | `ModuleNotFoundError: No module named 'pymysql'` or `streamlit` | Install with `python -m pip install PyMySQL streamlit` (use `python -m pip`, not `pip`). |
 | `Start directory is not importable: 'tests'` | You are not in the repository root. |
- 
+
 ---
- 
+
 # 13. Repository Structure
- 
+
 ```text
 .
 ├── README.md                      this file
@@ -611,13 +628,15 @@ The downloaded data is large and is not stored in Git (`data/` is ignored). The 
 ├── README_PERSON2.md              data pipeline and real dataset
 ├── person1_temporal_schema.sql    schema + apply_wikipedia_revision procedure
 ├── bench.py, bench_repeat.py      repeated benchmark (Experiment 3)
+├── benchmarks/                    benchmark results (growth 25/50/100%, interval run)
 │
 ├── pipeline/
 │   ├── download.py                download revisions from the Wikipedia API
 │   ├── transform.py               clean the raw JSON
 │   ├── load_real.py               replay revisions into MariaDB in time order
 │   ├── verify_load.py             check the database against the JSON
-│   └── make_subset.py             create 25% / 50% datasets for growth runs
+│   ├── make_subset.py             create 25% / 50% datasets for growth runs
+│   └── prepare_2024_candidate.py  rebuild the 2024-window dataset from preserved source files
 │
 ├── sql/
 │   └── experiments/temporal/      Experiment 1 (temporal correctness)
@@ -630,41 +649,34 @@ The downloaded data is large and is not stored in Git (`data/` is ignored). The 
 │   └── queries.py                 all SQL used by the interface
 │
 ├── tests/                         unit tests (python -m unittest discover -s tests)
-├── docs/                          experiment outputs and screenshots
+├── docs/                          experiment outputs and verification logs
 └── data/                          downloaded datasets (not in Git)
 ```
- 
-Each experiment folder or file contains enough information to reproduce its results.
- 
----
 
+Each experiment folder or file contains enough information to reproduce its results.
+
+---
 
 # 14. Results
 
-Experiment 1's real result is in section 8 and
-`docs/experiment1_output.txt`. Experiment 2's real import result is in section
-9 and `docs/real_data_verification.txt`. Experiment 3's measured growth,
-partitioning, storage, load, and query results are in section 10.
+| Experiment | Result | Evidence |
+| ---------- | ------ | -------- |
+| 1. Temporal correctness | 16 of 16 test cases returned the expected revision on MariaDB 13.0.2, including revisions one microsecond apart and two revisions in the same second. | `docs/experiment1_output.txt` (section 8) |
+| 2. Real history import | 1,017 revisions of 5 articles (window 2024-01-01 to 2026-10-22) were loaded and checked one by one: `checked 1017 revisions, 0 problem(s)`. | `docs/real_data_verification.txt` (section 9) |
+| 3. Growth and partitioning | 257, 511 and 1,017 stored versions for 257, 511 and 1,017 revisions. Data size grew about linearly (76.4, 152.0 and 303.0 MB). Mean query time stayed around 1 to 2.4 ms. Partitioning did not consistently reduce query time. | `benchmarks/growth_*_summary.csv` (section 10) |
 
-### Setup
+**What the three experiments show together**
 
-What dataset and database configuration were used?
+* The temporal model is correct: a revision date becomes the system timestamp, and `FOR SYSTEM_TIME AS OF` returns the revision that was current at that moment.
+* The same holds on real data: every imported revision is retrievable at its own moment, and the revision one microsecond earlier is the previous one.
+* Cost grows with the amount of history, because every revision is stored as a full version. At this size, query time does not grow noticeably.
 
-### Procedure
+**Limits**
 
-What operations were performed?
-
-### Results
-
-What did MariaDB actually produce?
-
-### Measurements
-
-What were the observed execution times, row counts, database sizes, etc.?
-
-### Conclusion
-
-What does the experiment tell us about the temporal model?
+* Five articles, a time window and not the full history of Wikipedia.
+* One machine and a single Docker container; timings are indicative, not general.
+* Content is stored and shown as wikitext, not rendered pages.
+* The load time of the verified real import was not recorded (section 9).
 
 ---
 
@@ -704,33 +716,33 @@ The following questions are currently part of the investigation:
 
 ### Temporal experiments
 
-* [ ] Establish baseline MariaDB temporal behaviour
-* [ ] Test historical timestamp handling
-* [ ] Validate `FOR SYSTEM_TIME AS OF`
-* [ ] Record revision/row/storage/import measurements
+* [x] Establish baseline MariaDB temporal behaviour
+* [x] Test historical timestamp handling
+* [x] Validate `FOR SYSTEM_TIME AS OF`
+* [x] Record revision/row/storage/import measurements
 
 ### Growth and partitioning
 
-* [ ] Define dataset sizes
-* [ ] Measure database growth
-* [ ] Measure import performance
-* [ ] Measure query performance
-* [ ] Implement/test partitioning
-* [ ] Compare results
+* [x] Define dataset sizes
+* [x] Measure database growth
+* [x] Measure import performance
+* [x] Measure query performance
+* [x] Implement/test partitioning
+* [x] Compare results
 
 ### Implementation
 
-* [ ] Complete database implementation
+* [x] Complete database implementation
 * [x] Implement data import
 * [ ] Implement required queries
 * [ ] Run final tests
 
-## Real data and interface
- 
+### Real data and interface
+
 * [x] Download, transform and load pipeline for real revisions
 * [x] Independent verification tool (`verify_load.py`)
 * [x] Interface version 0 (article, moment, side-by-side changes)
-* [ ] Real multi-year dataset loaded and verified
+* [x] Real multi-year dataset loaded and verified
 * [ ] Interface checked on the real dataset
 
 ---
@@ -762,28 +774,20 @@ Task 4
 Coding / final implementation
 ```
 
-The README will be updated throughout the project so that the documented architecture and experimental results remain synchronized with the implementation.
+The README was updated throughout the project so that the documented architecture and experimental results remain synchronized with the implementation.
 
 ---
 
 # 18. Conclusion
 
-The Wikipedia Time Machine project investigates the use of MariaDB system-versioned tables for preserving and querying the historical evolution of articles.
+The Wikipedia Time Machine project investigated whether MariaDB system-versioned tables can preserve and query the historical evolution of Wikipedia articles.
 
-The project combines database modelling, implementation, and experimental evaluation.
+**Correctness.** The temporal model works. By setting the session clock to each revision's own timestamp, the loader makes the historical moment the system time, and `FOR SYSTEM_TIME AS OF` returns the revision that was current at any chosen moment (16 of 16 test cases, correct to the microsecond). Revisions that share the same second are kept apart by one microsecond, so none is lost.
 
-The first experimental stage focuses on validating the core temporal model:
+**Real data.** 1,017 real revisions of five articles were imported and independently verified: each revision is retrievable at its own time, the revision one microsecond earlier is the previous one, and the number of stored versions equals the number of revisions (0 problems).
 
-```text
-revision date
-      ↓
-system timestamp
-      ↓
-FOR SYSTEM_TIME AS OF
-      ↓
-correct historical article
-```
+**Scalability.** Storage grows about linearly with the number of revisions (76.4 MB, 152.0 MB and 303.0 MB for 257, 511 and 1,017 revisions), because each revision is stored as a full version. Query time stayed around 1 to 2.4 ms across these sizes. Interval partitioning increased the number of partitions but did not consistently reduce query time, so for a dataset of this size a single history partition is enough. Interval partitioning becomes worthwhile when the history grows and old partitions need to be archived or dropped.
 
-The later growth and partitioning experiment evaluates how the temporal database behaves as the amount of historical data increases.
+**Interface.** A small Streamlit application lets a user choose an article and a moment (UTC) and see the page as it was, with a side-by-side comparison to the previous version. It shows the wikitext as stored, not a rendered page.
 
-Together, these experiments allow us to evaluate both the **correctness** and the **scalability** of the proposed temporal architecture.
+**Limits and next steps.** The results come from five articles on one machine and a time window rather than the full Wikipedia history, so they indicate the behaviour but do not prove it for much larger data. Natural next steps are a larger dataset on a larger machine, compression or delta storage for old versions, and rendering the wikitext as HTML in the interface.
