@@ -662,8 +662,8 @@ A year-aligned interval partitioning strategy with an article-period index is th
 
 - [x] Complete database implementation
 - [x] Implement data import
-- [ ] Implement required queries
-- [ ] Run final tests
+- [x] Implement required queries
+- [x] Run final tests
 
 ### Real data and interface
 
